@@ -1,4 +1,4 @@
-# invoice-batch-organizer · 发票批量整合器
+# invoice-filler · 发票批量整合器
 
 把**大量且分散的开票信息**（文字聊天 / Excel 录入表格 / 客户明细文件）整合进电子税务局数电发票**批量开票-导入开票模板**，生成一份填好的主模板副本。
 
@@ -78,7 +78,7 @@ python scripts/verify_generic.py <产物xlsx> <票数> <明细行数>
 
 ## 目录结构
 ```
-invoice-batch-organizer/
+invoice-filler/
 ├── SKILL.md                        # skill 元数据与使用说明
 ├── README.md                       # 本文件
 ├── PROMPT.txt                      # 详细填写规则（执行细则）
