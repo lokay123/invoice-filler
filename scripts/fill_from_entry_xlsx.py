@@ -58,6 +58,7 @@ for r in rows:
         idx = {}
         for i, name in enumerate(r[1:], start=2):
             name = str(name).strip() if name is not None else ''
+            name = {'规格/型号': '规格型号', '型号': '规格型号', '规格': '规格型号'}.get(name, name)
             if name in ('规格型号', '单位', '数量', '单价', '合计'):
                 idx[name] = i
         if not idx:
