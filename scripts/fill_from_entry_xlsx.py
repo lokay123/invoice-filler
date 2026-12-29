@@ -14,6 +14,7 @@
   以及 D:\\Desktop\\(V260401版)批量开票-导入开票模板.xlsx
 """
 import sys, os, shutil, datetime, re
+from collections import defaultdict
 sys.stdout.reconfigure(encoding='utf-8')
 from openpyxl import load_workbook
 
@@ -59,8 +60,14 @@ for r in rows:
             name = str(name).strip() if name is not None else ''
             if name in ('规格型号', '单位', '数量', '单价', '合计'):
                 idx[name] = i
+        if not idx:
+            raise SystemExit('发票 %s 的「货物明细」表头为空/无法识别（应为 规格型号|单位|数量|单价|合计 等）：%r' % (cur['no'], r))
         if '数量' not in idx:
-            raise SystemExit('表头未找到「数量」列：%r' % r)
+            raise SystemExit('发票 %s 表头未找到「数量」列：%r' % (cur['no'], r))
+        if '合计' not in idx and '单价' not in idx:
+            raise SystemExit('发票 %s 表头缺少「合计」列（且没有「单价」列可推算金额）：%r' % (cur['no'], r))
+        if '合计' not in idx:
+            print('  ! 发票 %s 表头无「合计」列，金额将按 数量×单价 补齐' % cur['no'])
     elif a_s.startswith('共'):
         for v in r[1:]:
             if isinstance(v, (int, float)):
@@ -83,6 +90,8 @@ for r in rows:
             return '' if v is None else (str(v).strip() if isinstance(v, str) else v)
         d = {'name': a_s, 'spec': pick('规格型号'), 'unit': pick('单位'),
              'qty': pick('数量'), 'price': pick('单价'), 'amt': pick('合计')}
+        if d['qty'] == '' or d['qty'] is None:
+            raise SystemExit('发票 %s 明细「%s」缺数量' % (cur['no'], a_s))
         if d['amt'] == '' or d['amt'] is None:      # 合计缺失时按 数量×单价 兜底
             d['amt'] = round(float(d['qty']) * float(d['price']), 2)
             print('  ! %s 明细「%s」缺合计，按 数量×单价=%s 补齐' % (cur['no'], d['name'], d['amt']))
@@ -210,3 +219,100 @@ for n in notes:
     print(' ', n)
 if not notes:
     print('  无')
+
+# ---------- 批内查重与校验 ----------
+def _num(v):
+    try:
+        return round(float(v), 4)
+    except Exception:
+        return str(v)
+
+def _dates(s):
+    return re.findall(r'\d{1,2}月\d{1,2}日', s or '')
+
+checks = []
+
+# 1) 同购买方 / 同税号多张票
+by_buyer, by_tin = defaultdict(list), defaultdict(list)
+for b in blocks:
+    by_buyer[b['buyer'].strip()].append(b)
+    if b.get('tin'):
+        by_tin[b['tin'].strip().upper()].append(b)
+for buyer, bs in by_buyer.items():
+    if len(bs) > 1:
+        checks.append('同买方多张票：「%s」共%d张 → %s' % (buyer, len(bs), '、'.join(x['no'] for x in bs)))
+for tin, bs in by_tin.items():
+    if len({x['buyer'].strip() for x in bs}) > 1:
+        checks.append('同税号对应多个名称：%s → %s' % (tin, '；'.join('%s=%s' % (x['no'], x['buyer']) for x in bs)))
+
+# 2) 整票重复（购买方 + 明细完全一致）
+sig_full = defaultdict(list)
+for b in blocks:
+    sig = (b['buyer'].strip(), tuple((str(d['name']), str(d['spec']), str(d['unit']),
+                                       _num(d['qty']), _num(d['price']), d['amt2']) for d in b['details']))
+    sig_full[sig].append(b['no'])
+for sig, nos in sig_full.items():
+    if len(nos) > 1:
+        checks.append('【疑似重复】整票重复：%s 明细完全相同 → %s' % (sig[0], '、'.join(nos)))
+
+# 3) 同买方同金额
+sig_amt = defaultdict(list)
+for b in blocks:
+    sig_amt[(b['buyer'].strip(), b['sum2'])].append(b['no'])
+for (buyer, amt), nos in sig_amt.items():
+    if len(nos) > 1:
+        checks.append('【疑似重复】同买方同金额：%s 合计 %.2f → %s' % (buyer, amt, '、'.join(nos)))
+
+# 4) 单票内重复明细行
+for b in blocks:
+    seen = defaultdict(list)
+    for i, d in enumerate(b['details'], 1):
+        seen[(str(d['name']), str(d['spec']), str(d['unit']),
+              _num(d['qty']), _num(d['price']), d['amt2'])].append(i)
+    for k, rows in seen.items():
+        if len(rows) > 1:
+            checks.append('【疑似重复】单票内重复明细：%s 第%s行完全相同（%s %s %s×%s=%.2f）' % (
+                b['no'], '、'.join(map(str, rows)), k[0], k[2], k[3], k[4], k[5]))
+
+# 5) 数量×单价≠合计
+for b in blocks:
+    for i, d in enumerate(b['details'], 1):
+        try:
+            q, p, a = float(d['qty']), float(d['price']), float(d['amt2'])
+        except Exception:
+            continue
+        if abs(q * p - a) > 0.011:
+            checks.append('数量×单价≠合计：%s 第%d行 %s：%s×%s=%.2f，票面 %.2f（差 %.2f）' % (
+                b['no'], i, d['name'], d['qty'], d['price'], q * p, a, abs(q * p - a)))
+
+# 6) 税号格式
+for b in blocks:
+    t = (b.get('tin') or '').strip()
+    if b.get('natural') == '是':
+        if t:
+            checks.append('自然人税号应为空：%s（%s）税号=%s' % (b['no'], b['buyer'], t))
+    else:
+        if not t:
+            checks.append('企业缺税号：%s（%s）' % (b['no'], b['buyer']))
+        elif not re.fullmatch(r'[0-9A-Z]{15}|[0-9A-Z]{18}', t.upper()):
+            checks.append('税号格式异常：%s（%s）税号=%s（长度%d，应为15或18位字母数字）' % (b['no'], b['buyer'], t, len(t)))
+
+# 7) 同买方多张票的备注日期重叠
+for buyer, bs in by_buyer.items():
+    if len(bs) < 2:
+        continue
+    dm = {b['no']: set(_dates(b.get('memo_text', ''))) for b in bs}
+    nos = [b['no'] for b in bs]
+    for i in range(len(nos)):
+        for j in range(i + 1, len(nos)):
+            common = dm[nos[i]] & dm[nos[j]]
+            if common:
+                checks.append('同买方日期重叠：%s 与 %s（%s）备注日期重叠：%s' % (
+                    nos[i], nos[j], buyer, '、'.join(sorted(common))))
+
+print('\n[查重与校验]')
+if checks:
+    for c in checks:
+        print(' ', c)
+else:
+    print('  无异常')
